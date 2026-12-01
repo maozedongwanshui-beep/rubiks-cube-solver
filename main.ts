@@ -3,6 +3,16 @@ import * as fs from 'node:fs';
 const NODE_BUDGET = 15_000_000;
 const INITIAL_NODE_BUDGET = 9_000_000;
 const MAX_PHASE_ONE = 14;
+const BATCH_SIZE = 10;
+const BATCH_NODES_PER_CUBE = 14_500_000;
+const ENDPOINT_NODES_PER_CUBE = 2_000_000;
+const ENDPOINT_MIN_LENGTH = 17;
+const SAME_END_MIN_LENGTH = 16;
+const SAME_END_PASSES = [
+  { turns: 2, visits: 1_000_000, batchVisitsPerCube: 16_000_000 },
+  { turns: 3, visits: 2_000_000, batchVisitsPerCube: 17_500_000 },
+  { turns: 4, visits: 1_000_000, batchVisitsPerCube: 17_750_000 },
+] as const;
 const FALLBACK_PHASE_ONE = 12;
 const MAX_SOLUTION = 24;
 const FACES = 'URFDLB';
@@ -350,11 +360,12 @@ const [withinSeven, withinEight] = triplePruning();
 
 const twistSlice = pruning(twistMove, sliceMove, 18);
 const flipSlice = pruning(flipMove, sliceMove, 18);
-// For each pair, cache the moves that decrease its bound and those
-// that leave the bound unchanged or decrease it.
-function pruningMoves(first: Uint16Array, second: Uint16Array, distances: Uint8Array, width = 18): Uint32Array {
+// Store the distance beside the decreasing move mask. A ten-move
+// phase-two entry also has room for the unchanged-or-decreasing mask.
+function pruningMoves(first: Uint16Array, second: Uint16Array, distances: Uint8Array, width: number) {
   const stride = second.length / width;
-  const masks = new Uint32Array(distances.length * 2);
+  const masks = new Uint32Array(distances.length);
+  const relaxed = new Uint32Array(width === 18 ? distances.length : 0);
   for (let index = 0; index < distances.length; index++) {
     const a = Math.floor(index / stride) * width;
     const b = index % stride * width;
@@ -366,18 +377,22 @@ function pruningMoves(first: Uint16Array, second: Uint16Array, distances: Uint8A
       if (next < here) decrease |= 1 << move;
       if (next <= here) noIncrease |= 1 << move;
     }
-    masks[index * 2] = decrease;
-    masks[index * 2 + 1] = noIncrease;
+    if (width === 18) {
+      masks[index] = (here << 18) | decrease;
+      relaxed[index] = noIncrease;
+    } else {
+      masks[index] = (here << 20) | (noIncrease << 10) | decrease;
+    }
   }
-  return masks;
+  return { masks, relaxed };
 }
 
-const twistSliceChoices = pruningMoves(twistMove, sliceMove, twistSlice);
-const flipSliceChoices = pruningMoves(flipMove, sliceMove, flipSlice);
+const { masks: twistSliceChoices, relaxed: twistSliceRelaxed } = pruningMoves(twistMove, sliceMove, twistSlice, 18);
+const { masks: flipSliceChoices, relaxed: flipSliceRelaxed } = pruningMoves(flipMove, sliceMove, flipSlice, 18);
 const cornerMiddle = pruning(cornerMove, middleMove, 10);
 const edgeMiddle = pruning(edgeMove, middleMove, 10);
-const cornerMiddleChoices = pruningMoves(cornerMove, middleMove, cornerMiddle, 10);
-const edgeMiddleChoices = pruningMoves(edgeMove, middleMove, edgeMiddle, 10);
+const { masks: cornerMiddleChoices } = pruningMoves(cornerMove, middleMove, cornerMiddle, 10);
+const { masks: edgeMiddleChoices } = pruningMoves(edgeMove, middleMove, edgeMiddle, 10);
 
 function allowedMoves(indices: number[]): number[][] {
   return identity(7).map(previous => identity(indices.length).filter(column => {
@@ -393,6 +408,62 @@ const phaseOneExitMoves = phaseOneExitTurns.reduce((mask, move) => mask | 1 << m
 const allowedTwo = allowedMoves(PHASE_TWO).map(columns => columns.reduce((mask, column) => mask | 1 << column, 0));
 const moveFace = allMoves.map(move => Math.floor(move / 3));
 const suffixInverse = [2, 1, 0];
+
+const cornerOrientationWeights = [729, 243, 81, 27, 9, 3, 1];
+const cornerOrientations = identity(2187).map(rank => decodeOrientation(rank, 8, 3));
+const edgeOrientations = identity(2048).map(rank => decodeOrientation(rank, 12, 2));
+// Precompute the orientation and slice effect of canonical four-turn tails.
+const tailWords: { packed: number; t: number; f: number; s: number }[] = [];
+function prepareTails() {
+  const word = new Uint8Array(4);
+  function grow(depth: number, previous: number, packed: number) {
+    if (depth === 4) {
+      let t = 0;
+      let f = 0;
+      let s = 0;
+      for (let i = 4 - 1; i >= 0; i--) {
+        const move = word[i];
+        t = twistMove[t * 18 + move];
+        f = flipMove[f * 18 + move];
+        s = sliceMove[s * 18 + move];
+      }
+      tailWords.push({ packed, t, f, s });
+      return;
+    }
+    const allowed = depth === 4 - 1 ? phaseOneExitTurns : allMoves;
+    for (const move of allowed) {
+      if (!(allowedOne[moveFace[move]] & (1 << previous))) continue;
+      word[depth] = move;
+      grow(depth + 1, move, (packed << 5) | move);
+    }
+  }
+  for (const move of allMoves) {
+    word[0] = move;
+    grow(1, move, (1 << 5) | move);
+  }
+}
+prepareTails();
+
+// Left multiplication composes a tail's piece-oriented coordinates
+// through the starting cube's permutation and orientation.
+function projection(cube: Cubie): [Uint16Array, Uint16Array, Uint16Array] {
+  const twists = Uint16Array.from(cornerOrientations, orient => {
+    let rank = 0;
+    for (let i = 0; i < 7; i++) rank += cornerOrientationWeights[i] * ((orient[cube.cp[i]] + cube.co[i]) % 3);
+    return rank;
+  });
+  const flips = Uint16Array.from(edgeOrientations, orient => {
+    let rank = 0;
+    for (let i = 0; i < 11; i++) rank = (rank << 1) | (orient[cube.ep[i]] ^ cube.eo[i]);
+    return rank;
+  });
+  const slices = Uint16Array.from(sliceMasks, mask => {
+    let shifted = 0;
+    for (let i = 0; i < 12; i++) if (mask & (1 << cube.ep[i])) shifted |= 1 << i;
+    return sliceRank[shifted];
+  });
+  return [twists, flips, slices];
+}
 
 function frame(mapping: number[]) {
   const slots = identity(54);
@@ -430,10 +501,29 @@ function phaseOneBound(t: number, f: number, s: number): number {
   return Math.max(twistSlice[t * 495 + s], flipSlice[f * 495 + s]);
 }
 
-function solve(input: string): { solution: number[]; nodes: number } {
+// Combine turns on the same face across an adjacent opposite-face turn.
+function simplify(solution: number[]): number[] {
+  const reduced: number[] = [];
+  for (const move of solution) {
+    const current = moveFace[move];
+    let match = reduced.length - 1;
+    if (match >= 0 && Math.abs(moveFace[reduced[match]] - current) === 3) match--;
+    if (match >= 0 && moveFace[reduced[match]] === current) {
+      const turns = (reduced[match] % 3 + move % 3 + 2) % 4;
+      if (turns) reduced[match] = current * 3 + turns - 1;
+      else reduced.splice(match, 1);
+    } else {
+      reduced.push(move);
+    }
+  }
+  return reduced;
+}
+
+function solve(input: string, incumbent?: number[], endpointBudget = 0, tailLength: 0 | 2 | 3 | 4 = 0):
+  { solution: number[]; nodes: number } {
   if (input === [...FACES].map(color => color.repeat(9)).join('')) return { solution: [], nodes: 0 };
-  function variant(cube: Cubie, rotation: typeof frames[number], direction: number, suffix = -1) {
-    return { cube, t: twist(cube), f: flip(cube), s: slice(cube), rotation, direction, suffix };
+  function variant(cube: Cubie, rotation: typeof frames[number], direction: number, tail: number[] = [], prefix = -1) {
+    return { cube, t: twist(cube), f: flip(cube), s: slice(cube), rotation, direction, tail, prefix };
   }
 
   const variants = frames.flatMap(rotation => {
@@ -442,9 +532,9 @@ function solve(input: string): { solution: number[]; nodes: number } {
   });
 
   let nodes = 0;
-  let limit = INITIAL_NODE_BUDGET;
-  let best: number[] | undefined;
-  let target = MAX_SOLUTION;
+  let limit = incumbent ? endpointBudget : INITIAL_NODE_BUDGET;
+  let best = incumbent;
+  let target = incumbent ? incumbent.length - 1 - (tailLength || 2) : MAX_SOLUTION;
   let depthOne = 0;
   let start = variants[0];
   const path = new Int8Array(MAX_SOLUTION);
@@ -464,13 +554,15 @@ function solve(input: string): { solution: number[]; nodes: number } {
     const ei = e * 10;
     const mi = m * 10;
     const cm = c * 24 + m;
-    const dc = left - cornerMiddle[cm];
+    const cornerEntry = cornerMiddleChoices[cm];
+    const dc = left - (cornerEntry >>> 20);
     let choices = allowedTwo[previous];
-    if (dc < 2) choices &= cornerMiddleChoices[2 * cm + dc];
+    if (dc < 2) choices &= cornerEntry >>> (10 * dc);
     if (!choices) return false;
     const em = e * 24 + m;
-    const de = left - edgeMiddle[em];
-    if (de < 2) choices &= edgeMiddleChoices[2 * em + de];
+    const edgeEntry = edgeMiddleChoices[em];
+    const de = left - (edgeEntry >>> 20);
+    if (de < 2) choices &= edgeEntry >>> (10 * de);
     while (choices) {
       const column = 31 - Math.clz32(choices & -choices);
       choices &= choices - 1;
@@ -512,12 +604,13 @@ function solve(input: string): { solution: number[]; nodes: number } {
     for (let length = lower; length <= target - depthOne && nodes < limit; length++) {
       if (!phaseTwo(c, e, m, length, previous, depthOne)) continue;
       best = Array.from(path.subarray(0, depthOne + length), start.rotation.unmap);
-      if (start.suffix >= 0) best.push(start.rotation.unmap(start.suffix));
+      for (const move of start.tail) best.push(start.rotation.unmap(move));
+      if (start.prefix >= 0) best.unshift(start.rotation.unmap(start.prefix));
       if (start.direction) {
         best.reverse();
         best = best.map(move => 3 * moveFace[move] + suffixInverse[move % 3]);
       }
-      target = best.length - (start.suffix < 0 ? 1 : 2);
+      target = best.length - 1 - start.tail.length - Number(start.prefix >= 0);
       return true;
     }
     return false;
@@ -538,13 +631,15 @@ function solve(input: string): { solution: number[]; nodes: number } {
     // Move the phase boundary left if the prefix ends in a subgroup move.
     if (left === 1) choices &= phaseOneExitMoves;
     const ts = t * 495 + s;
-    const dt = left - twistSlice[ts];
-    if (dt < 2) choices &= twistSliceChoices[2 * ts + dt];
+    const twistEntry = twistSliceChoices[ts];
+    const dt = left - (twistEntry >>> 18);
+    if (dt < 2) choices &= dt === 0 ? twistEntry : twistSliceRelaxed[ts];
     if (!choices) return false;
 
     const fs = f * 495 + s;
-    const df = left - flipSlice[fs];
-    if (df < 2) choices &= flipSliceChoices[2 * fs + df];
+    const flipEntry = flipSliceChoices[fs];
+    const df = left - (flipEntry >>> 18);
+    if (df < 2) choices &= df === 0 ? flipEntry : flipSliceRelaxed[fs];
     if (!choices) return false;
 
     const ti = t * 18;
@@ -585,13 +680,72 @@ function solve(input: string): { solution: number[]; nodes: number } {
     }
   }
 
+  if (incumbent) {
+    const alternatives: typeof variants = [];
+    for (const { cube, rotation, direction } of variants) {
+      if (tailLength === 4) {
+        const [twists, flips, slices] = projection(cube);
+        for (const word of tailWords) {
+          const index = tripleIndex(twists[word.t], flips[word.f], slices[word.s]);
+          if (!(withinEight[index >>> 5] & (1 << (index & 31)))) continue;
+          const tail: number[] = [];
+          for (let code = word.packed; code > 1; code >>>= 5) tail.push(code & 31);
+          let shifted = cube;
+          for (let i = tail.length - 1; i >= 0; i--) shifted = apply(moves[tail[i]], shifted);
+          alternatives.push(variant(shifted, rotation, direction, tail));
+        }
+        continue;
+      }
+      for (const last of tailLength === 3 ? allMoves : phaseOneExitTurns) {
+        const adjusted = apply(moves[last], cube);
+        if (!tailLength) {
+          // Removing one turn at each end exposes a new phase-one start.
+          for (const first of phaseOneExitTurns) {
+            alternatives.push(variant(apply(adjusted, moves[first]), rotation, direction, [last], first));
+          }
+          continue;
+        }
+        // Apply the fixed tail to the left of the cube, from its last turn inwards.
+        for (const second of allMoves) {
+          if (!(allowedOne[moveFace[second]] & (1 << last))) continue;
+          const shifted = apply(moves[second], adjusted);
+          if (tailLength === 2) {
+            alternatives.push(variant(shifted, rotation, direction, [second, last]));
+            continue;
+          }
+          for (const third of phaseOneExitTurns) {
+            if (!(allowedOne[moveFace[third]] & (1 << second))) continue;
+            alternatives.push(variant(apply(moves[third], shifted), rotation, direction, [third, second, last]));
+          }
+        }
+      }
+    }
+    const ordered = alternatives.map(entry => {
+      const { t, f, s } = entry;
+      const index = tripleIndex(t, f, s);
+      const bit = 1 << (index & 31);
+      const bound = phaseOneBound(t, f, s);
+      if (withinSeven[index >>> 5] & bit) return { entry, depth: bound };
+      const depth = withinEight[index >>> 5] & bit ? 8 : Math.max(9, bound);
+      return { entry, depth };
+    }).sort((a, b) => a.depth - b.depth);
+    for (depthOne = ordered[0]?.depth ?? MAX_PHASE_ONE + 1; depthOne <= MAX_PHASE_ONE && depthOne <= target && nodes < limit; depthOne++) {
+      for (const { entry, depth } of ordered) {
+        if (depth > depthOne || nodes >= limit) break;
+        start = entry;
+        search();
+      }
+    }
+    return { solution: best!, nodes };
+  }
+
   searchFrames(variants);
 
   if (best && best.length >= 16) {
     // To allow a terminal turn M outside the subgroup, solve M * cube
     // and append M in the frame before reversing any inverse solution.
     const alternatives = variants.flatMap(({ cube, rotation, direction }) =>
-      phaseOneExitTurns.map(move => variant(apply(moves[move], cube), rotation, direction, move)));
+      phaseOneExitTurns.map(move => variant(apply(moves[move], cube), rotation, direction, [move])));
     limit = NODE_BUDGET;
     target = best.length - 2;
     searchFrames(alternatives);
@@ -612,13 +766,47 @@ function solve(input: string): { solution: number[]; nodes: number } {
 const inputDir = process.argv[2] ?? '/input';
 const outputDir = process.argv[3] ?? '/output';
 const lastId = process.argv[2] === undefined ? 10 : 999;
-for (const id of fs.readdirSync(inputDir).filter(name => /^i\d{3}$/.test(name)).sort()) {
-  if (Number(id.slice(1)) < 1 || Number(id.slice(1)) > lastId) continue;
-  const inputPath = `${inputDir}/${id}/cube.txt`;
-  if (!fs.existsSync(inputPath)) continue;
-  const { solution, nodes } = solve(fs.readFileSync(inputPath, 'utf8').trim());
-  const destination = `${outputDir}/${id}`;
-  fs.mkdirSync(destination, { recursive: true });
-  fs.writeFileSync(`${destination}/solution.txt`, solution.map(move => FACES[moveFace[move]] + SUFFIX[move % 3]).join(' '));
-  console.error(`${id} ${solution.length} moves ${nodes} nodes`);
+const cases = fs.readdirSync(inputDir).filter(id => {
+  if (!/^i\d{3}$/.test(id)) return false;
+  const number = Number(id.slice(1));
+  return number >= 1 && number <= lastId && fs.existsSync(`${inputDir}/${id}/cube.txt`);
+}).sort();
+
+for (let offset = 0; offset < cases.length; offset += BATCH_SIZE) {
+  const batch = cases.slice(offset, offset + BATCH_SIZE).map(id => {
+    const input = fs.readFileSync(`${inputDir}/${id}/cube.txt`, 'utf8').trim();
+    return { id, input, ...solve(input) };
+  });
+  let remaining = batch.length * BATCH_NODES_PER_CUBE
+    - batch.reduce((total, cube) => total + cube.nodes, 0);
+  // Every cube has a solution before the remaining batch visits are allocated.
+  const hardest = batch.filter(cube => cube.solution.length >= ENDPOINT_MIN_LENGTH)
+    .sort((a, b) => b.solution.length - a.solution.length);
+  for (const cube of hardest) {
+    if (remaining <= 0) break;
+    const result = solve(cube.input, cube.solution, Math.min(ENDPOINT_NODES_PER_CUBE, remaining));
+    cube.solution = result.solution;
+    cube.nodes += result.nodes;
+    remaining -= result.nodes;
+  }
+  for (const cube of batch) cube.solution = simplify(cube.solution);
+  for (const { turns, visits, batchVisitsPerCube } of SAME_END_PASSES) {
+    let available = batch.length * batchVisitsPerCube - batch.reduce((total, cube) => total + cube.nodes, 0);
+    const candidates = batch.filter(cube => cube.solution.length >= SAME_END_MIN_LENGTH)
+      .sort((a, b) => b.solution.length - a.solution.length);
+    for (const cube of candidates) {
+      if (available <= 0) break;
+      const result = solve(cube.input, cube.solution, Math.min(visits, available), turns);
+      const improved = simplify(result.solution);
+      if (improved.length < cube.solution.length) cube.solution = improved;
+      cube.nodes += result.nodes;
+      available -= result.nodes;
+    }
+  }
+  for (const { id, solution, nodes } of batch) {
+    const destination = `${outputDir}/${id}`;
+    fs.mkdirSync(destination, { recursive: true });
+    fs.writeFileSync(`${destination}/solution.txt`, solution.map(move => FACES[moveFace[move]] + SUFFIX[move % 3]).join(' '));
+    console.error(`${id} ${solution.length} moves ${nodes} nodes`);
+  }
 }
