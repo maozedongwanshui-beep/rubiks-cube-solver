@@ -4,4 +4,4 @@ Run `node main.ts [inputDir] [outputDir]` with Node 22.18 or later in the Node 2
 
 The solver builds its coordinate tables in memory. It searches three cube axes in both directions and tightens the total-length bound when it finds a shorter solution. Phase one uses paired orientation and slice bounds plus joint twist, flip, and slice reachability within seven and eight moves. Eight cube symmetries reduce the size of the joint tables. Phase two uses paired permutation bounds to filter moves before visiting them.
 
-`NODE_BUDGET` caps DFS visits per cube. If the main pass finds no solution, a separate pass with the same cap looks for a first solution. Search limits depend only on the input and node counts.
+The initial search uses up to `INITIAL_NODE_BUDGET` DFS visits per cube. For solutions of 16 moves or more, the solver can use the rest of `NODE_BUDGET` to search with a terminal turn outside phase two. A separate first-solution fallback also has an `INITIAL_NODE_BUDGET` cap. Search limits depend only on the input and node counts.

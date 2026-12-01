@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 
-const NODE_BUDGET = 9_000_000;
+const NODE_BUDGET = 15_000_000;
+const INITIAL_NODE_BUDGET = 9_000_000;
 const MAX_PHASE_ONE = 14;
 const FALLBACK_PHASE_ONE = 12;
 const MAX_SOLUTION = 24;
@@ -111,20 +112,20 @@ const factorial = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
 const bitCount = new Uint8Array(256);
 for (let i = 1; i < bitCount.length; i++) bitCount[i] = bitCount[i >> 1] + (i & 1);
 
-function encodePermutation(values: ArrayLike<number>, start = 0, size = values.length): number {
+function encodePermutation(values: number[]): number {
   let rank = 0;
   let used = 0;
-  for (let i = 0; i < size; i++) {
-    const piece = values[start + i] - start;
+  for (let i = 0; i < values.length - 1; i++) {
+    const piece = values[i];
     const bit = 1 << piece;
-    rank = rank * (size - i) + piece - bitCount[used & (bit - 1)];
+    rank = rank * (values.length - i) + piece - bitCount[used & (bit - 1)];
     used |= bit;
   }
   return rank;
 }
 
-function decodePermutation(rank: number, size: number, offset = 0): number[] {
-  const available = identity(size).map(i => offset + i);
+function decodePermutation(rank: number, size: number): number[] {
+  const available = identity(size);
   return identity(size).map(i => {
     const stride = factorial[size - i - 1];
     const [piece] = available.splice(Math.floor(rank / stride), 1);
@@ -154,12 +155,57 @@ const twistMove = moveTable(2187, allMoves, (c, r) => { c.co = decodeOrientation
 const flipMove = moveTable(2048, allMoves, (c, r) => { c.eo = decodeOrientation(r, 12, 2); }, flip);
 const sliceMove = moveTable(495, allMoves, (c, r) => { c.ep = decodeSlice(r); }, slice);
 
-const cornerMove = moveTable(40320, PHASE_TWO, (c, r) => { c.cp = decodePermutation(r, 8); },
-  c => encodePermutation(c.cp));
-const edgeMove = moveTable(40320, PHASE_TWO, (c, r) => { c.ep = decodePermutation(r, 8).concat([8,9,10,11]); },
-  c => encodePermutation(c.ep, 0, 8));
-const middleMove = moveTable(24, PHASE_TWO, (c, r) => { c.ep = identity(8).concat(decodePermutation(r, 4, 8)); },
-  c => encodePermutation(c.ep, 8, 4));
+function permutationMoves(size: number, offset: number, indices: number[], edge: boolean): Uint16Array {
+  const width = indices.length;
+  const map = indices.map(move => (edge ? moves[move].ep : moves[move].cp)
+    .slice(offset, offset + size).map(from => from - offset));
+  const table = new Uint16Array(factorial[size] * width);
+  for (let rank = 0; rank < factorial[size]; rank++) {
+    const positions = decodePermutation(rank, size);
+    for (let move = 0; move < width; move++) {
+      const sources = map[move];
+      let used = 0;
+      let next = 0;
+      for (let i = 0; i < size - 1; i++) {
+        const piece = positions[sources[i]];
+        const bit = 1 << piece;
+        next = next * (size - i) + piece - bitCount[used & (bit - 1)];
+        used |= bit;
+      }
+      table[rank * width + move] = next;
+    }
+  }
+  return table;
+}
+
+const cornerMoves = permutationMoves(8, 0, allMoves, false);
+const edgeChanges = Uint8Array.from(moves.flatMap(move =>
+  move.ep.flatMap((source, dest) => source === dest ? [] : [dest, source])));
+const middleRanks = new Uint8Array(4096);
+for (let rank = 0; rank < 24; rank++) {
+  const [a, b, c, d] = decodePermutation(rank, 4);
+  middleRanks[(a << 9) | (b << 6) | (c << 3) | d] = rank;
+}
+function regularEdgeRank(edges: Uint8Array, start: number): number {
+  let used = 0;
+  let rank = 0;
+  for (let i = 0; i < 7; i++) {
+    const piece = edges[start + i];
+    const bit = 1 << piece;
+    rank = rank * (8 - i) + piece - bitCount[used & (bit - 1)];
+    used |= bit;
+  }
+  return rank;
+}
+
+const cornerMove = new Uint16Array(40320 * 10);
+for (let c = 0; c < 40320; c++) {
+  for (let column = 0; column < 10; column++) {
+    cornerMove[c * 10 + column] = cornerMoves[c * 18 + PHASE_TWO[column]];
+  }
+}
+const edgeMove = permutationMoves(8, 0, PHASE_TWO, true);
+const middleMove = permutationMoves(4, 8, PHASE_TWO, true);
 
 function pruning(first: Uint16Array, second: Uint16Array, width: number): Uint8Array {
   const stride = second.length / width;
@@ -240,13 +286,25 @@ for (let t = 0; t < 2187; t++) {
 }
 
 const EXACT_PHASE_ONE = 8;
-const tripleStride = 2048 * 495;
+// Pad the 495 slice ranks to 512 so the triple coordinates occupy
+// separate bit fields and the breadth-first search can unpack them cheaply.
+const tripleStride = 2048 * 512;
+// Put the symmetry in the low bits of the twist offset. The stride is
+// divisible by eight, so the row and the symmetry fit in one lookup.
+const tripleTwist = Uint32Array.from(twistOrbit, (orbit, t) =>
+  orbit * tripleStride + twistToRepresentative[t]);
+const tripleFlip = Uint32Array.from(flipSym.flatMap(row => Array.from(row, f => f << 9)));
+const tripleSlice = Uint16Array.from(sliceSym.flatMap(row => Array.from({ length: 512 }, (_, s) => row[s] ?? 0)));
+
 function tripleIndex(t: number, f: number, s: number): number {
-  const sym = twistToRepresentative[t];
-  return twistOrbit[t] * tripleStride + flipSym[sym][f] * 495 + sliceSym[sym][s];
+  const key = tripleTwist[t];
+  const sym = key & 7;
+  return (key - sym) + tripleFlip[(sym << 11) + f] + tripleSlice[(sym << 9) + s];
 }
 
 function triplePruning(): [Uint32Array, Uint32Array] {
+  const twistKeys = Uint32Array.from(twistRepresentatives.flatMap(t =>
+    allMoves.map(move => tripleTwist[twistMove[t * 18 + move]])));
   const reached = new Uint32Array(Math.ceil(twistRepresentatives.length * tripleStride / 32));
   reached[0] = 1;
   let withinSeven = reached;
@@ -256,24 +314,27 @@ function triplePruning(): [Uint32Array, Uint32Array] {
     if (depth === 8) withinSeven = reached.slice();
     for (let i = 0; i < frontier.length; i++) {
       const index = frontier[i];
-      const orbit = (index / tripleStride) | 0;
-      const t = twistRepresentatives[orbit] * 18;
-      const f = (((index % tripleStride) / 495) | 0) * 18;
-      const s = (index % 495) * 18;
+      const orbit = index >>> 20;
+      const t = orbit * 18;
+      const f = ((index >>> 9) & 2047) * 18;
+      const s = (index & 511) * 18;
       for (let move = 0; move < 18; move++) {
-        const child = tripleIndex(twistMove[t + move], flipMove[f + move], sliceMove[s + move]);
+        const key = twistKeys[t + move];
+        const sym = key & 7;
+        const child = (key - sym) + tripleFlip[(sym << 11) + flipMove[f + move]]
+          + tripleSlice[(sym << 9) + sliceMove[s + move]];
         const bit = 1 << (child & 31);
         if (reached[child >>> 5] & bit) continue;
         reached[child >>> 5] |= bit;
         // Several symmetries can map a twist to its representative.
         // Mark every equivalent edge state so one fixed map suffices for lookup.
-        const childOrbit = (child / tripleStride) | 0;
+        const childOrbit = child >>> 20;
         const stabilizers = twistStabilizers[childOrbit];
         if (stabilizers.length) {
-          const childFlip = ((child % tripleStride) / 495) | 0;
-          const childSlice = child % 495;
+          const childFlip = (child >>> 9) & 2047;
+          const childSlice = child & 511;
           for (const sym of stabilizers) {
-            const twin = childOrbit * tripleStride + flipSym[sym][childFlip] * 495 + sliceSym[sym][childSlice];
+            const twin = childOrbit * tripleStride + (flipSym[sym][childFlip] << 9) + sliceSym[sym][childSlice];
             reached[twin >>> 5] |= 1 << (twin & 31);
           }
         }
@@ -327,7 +388,8 @@ function allowedMoves(indices: number[]): number[][] {
 }
 
 const allowedOne = allowedMoves(allMoves).map(columns => columns.reduce((mask, move) => mask | 1 << move, 0));
-const phaseOneExitMoves = [3, 5, 6, 8, 12, 14, 15, 17].reduce((mask, move) => mask | 1 << move, 0);
+const phaseOneExitTurns = [3, 5, 6, 8, 12, 14, 15, 17];
+const phaseOneExitMoves = phaseOneExitTurns.reduce((mask, move) => mask | 1 << move, 0);
 const allowedTwo = allowedMoves(PHASE_TWO).map(columns => columns.reduce((mask, column) => mask | 1 << column, 0));
 const moveFace = allMoves.map(move => Math.floor(move / 3));
 const suffixInverse = [2, 1, 0];
@@ -370,23 +432,28 @@ function phaseOneBound(t: number, f: number, s: number): number {
 
 function solve(input: string): { solution: number[]; nodes: number } {
   if (input === [...FACES].map(color => color.repeat(9)).join('')) return { solution: [], nodes: 0 };
+  function variant(cube: Cubie, rotation: typeof frames[number], direction: number, suffix = -1) {
+    return { cube, t: twist(cube), f: flip(cube), s: slice(cube), rotation, direction, suffix };
+  }
+
   const variants = frames.flatMap(rotation => {
     const direct = rotation.convert(input);
-    return [direct, inverse(direct)].map((cube, direction) => ({
-      cube, t: twist(cube), f: flip(cube), s: slice(cube), rotation, direction,
-    }));
+    return [variant(direct, rotation, 0), variant(inverse(direct), rotation, 1)];
   });
 
   let nodes = 0;
-  let limit = NODE_BUDGET;
+  let limit = INITIAL_NODE_BUDGET;
   let best: number[] | undefined;
   let target = MAX_SOLUTION;
   let depthOne = 0;
   let start = variants[0];
   const path = new Int8Array(MAX_SOLUTION);
   const replayPath = new Int8Array(MAX_PHASE_ONE).fill(-1);
-  const corners = Array.from({ length: MAX_PHASE_ONE + 1 }, () => new Uint8Array(8));
-  const edges = Array.from({ length: MAX_PHASE_ONE + 1 }, () => new Uint8Array(12));
+  const corners = new Uint16Array(MAX_PHASE_ONE + 1);
+  // Each replay row holds twelve edge IDs. Copy the row in three words,
+  // then update the four edge positions affected by the turn.
+  const edgeWords = new Uint32Array(3 * (MAX_PHASE_ONE + 1));
+  const edges = new Uint8Array(edgeWords.buffer);
 
   function phaseTwo(c: number, e: number, m: number, left: number, previous: number, depth: number): boolean {
     if (nodes >= limit) return false;
@@ -421,26 +488,36 @@ function solve(input: string): { solution: number[]; nodes: number } {
     while (firstChanged < depthOne && path[firstChanged] === replayPath[firstChanged]) firstChanged++;
     for (let depth = firstChanged; depth < depthOne; depth++) {
       replayPath[depth] = path[depth];
-      const move = moves[path[depth]];
-      const cp = corners[depth];
-      const ep = edges[depth];
-      const nextCp = corners[depth + 1];
-      const nextEp = edges[depth + 1];
-      for (let i = 0; i < 8; i++) nextCp[i] = cp[move.cp[i]];
-      for (let i = 0; i < 12; i++) nextEp[i] = ep[move.ep[i]];
+      const move = path[depth];
+      corners[depth + 1] = cornerMoves[corners[depth] * 18 + move];
+      const from = depth * 12;
+      const to = from + 12;
+      const word = depth * 3;
+      edgeWords[word + 3] = edgeWords[word];
+      edgeWords[word + 4] = edgeWords[word + 1];
+      edgeWords[word + 5] = edgeWords[word + 2];
+      for (let i = move * 8, end = i + 8; i < end; i += 2) {
+        edges[to + edgeChanges[i]] = edges[from + edgeChanges[i + 1]];
+      }
     }
-    const c = encodePermutation(corners[depthOne]);
-    const e = encodePermutation(edges[depthOne], 0, 8);
-    const m = encodePermutation(edges[depthOne], 8, 4);
-    const lower = Math.max(cornerMiddle[c * 24 + m], edgeMiddle[e * 24 + m]);
+    const c = corners[depthOne];
+    const offset = depthOne * 12;
+    const middle = ((edges[offset + 8] & 7) << 9) | ((edges[offset + 9] & 7) << 6)
+      | ((edges[offset + 10] & 7) << 3) | (edges[offset + 11] & 7);
+    const m = middleRanks[middle];
+    const cornerBound = cornerMiddle[c * 24 + m];
+    if (cornerBound > target - depthOne) return false;
+    const e = regularEdgeRank(edges, offset);
+    const lower = Math.max(cornerBound, edgeMiddle[e * 24 + m]);
     for (let length = lower; length <= target - depthOne && nodes < limit; length++) {
       if (!phaseTwo(c, e, m, length, previous, depthOne)) continue;
       best = Array.from(path.subarray(0, depthOne + length), start.rotation.unmap);
+      if (start.suffix >= 0) best.push(start.rotation.unmap(start.suffix));
       if (start.direction) {
         best.reverse();
         best = best.map(move => 3 * moveFace[move] + suffixInverse[move % 3]);
       }
-      target = best.length - 1;
+      target = best.length - (start.suffix < 0 ? 1 : 2);
       return true;
     }
     return false;
@@ -448,10 +525,14 @@ function solve(input: string): { solution: number[]; nodes: number } {
 
   let firstOnly = false;
   function phaseOne(t: number, f: number, s: number, left: number, previous: number): boolean {
-    if (nodes >= limit) return false;
-    nodes++;
+    // Propagate a stop through the recursion on budget exhaustion or
+    // when the fallback pass finds its first solution.
+    if (++nodes >= limit) return true;
     if (depthOne > target) return false;
-    if (left === 0) return finish(previous) && firstOnly;
+    if (left === 0) {
+      const found = finish(previous);
+      return nodes >= limit || (found && firstOnly);
+    }
     const depth = depthOne - left;
     let choices = allowedOne[previous];
     // Move the phase boundary left if the prefix ends in a subgroup move.
@@ -466,20 +547,22 @@ function solve(input: string): { solution: number[]; nodes: number } {
     if (df < 2) choices &= flipSliceChoices[2 * fs + df];
     if (!choices) return false;
 
+    const ti = t * 18;
+    const fi = f * 18;
+    const si = s * 18;
+    const reachable = left === 8 ? withinSeven : left === 9 ? withinEight : undefined;
     while (choices) {
       const move = 31 - Math.clz32(choices & -choices);
       choices &= choices - 1;
-      const nextT = twistMove[t * 18 + move];
-      const nextF = flipMove[f * 18 + move];
-      const nextS = sliceMove[s * 18 + move];
-      if (left === 8 || left === 9) {
+      const nextT = twistMove[ti + move];
+      const nextF = flipMove[fi + move];
+      const nextS = sliceMove[si + move];
+      if (reachable) {
         const index = tripleIndex(nextT, nextF, nextS);
-        const reachable = left === 8 ? withinSeven : withinEight;
         if (!(reachable[index >>> 5] & (1 << (index & 31)))) continue;
       }
       path[depth] = move;
       if (phaseOne(nextT, nextF, nextS, left - 1, moveFace[move])) return true;
-      if (nodes >= limit) return false;
     }
     return false;
   }
@@ -487,22 +570,35 @@ function solve(input: string): { solution: number[]; nodes: number } {
   function search(): boolean {
     if (phaseOneBound(start.t, start.f, start.s) > depthOne) return false;
     replayPath[0] = -1;
-    corners[0].set(start.cube.cp);
-    edges[0].set(start.cube.ep);
+    corners[0] = encodePermutation(start.cube.cp);
+    edges.set(start.cube.ep);
     return phaseOne(start.t, start.f, start.s, depthOne, 6);
   }
 
-  // Visit each phase-one depth once across all frames and tighten the
-  // total-length bound whenever a shorter completion is found.
-  for (depthOne = 0; depthOne <= MAX_PHASE_ONE && depthOne <= target && nodes < limit; depthOne++) {
-    for (start of variants) {
-      if (nodes >= limit) break;
-      search();
+  function searchFrames(candidates: typeof variants) {
+    // Visit each phase-one depth across the frames with the current target.
+    for (depthOne = 0; depthOne <= MAX_PHASE_ONE && depthOne <= target && nodes < limit; depthOne++) {
+      for (start of candidates) {
+        if (nodes >= limit) break;
+        search();
+      }
     }
   }
 
+  searchFrames(variants);
+
+  if (best && best.length >= 16) {
+    // To allow a terminal turn M outside the subgroup, solve M * cube
+    // and append M in the frame before reversing any inverse solution.
+    const alternatives = variants.flatMap(({ cube, rotation, direction }) =>
+      phaseOneExitTurns.map(move => variant(apply(moves[move], cube), rotation, direction, move)));
+    limit = NODE_BUDGET;
+    target = best.length - 2;
+    searchFrames(alternatives);
+  }
+
   if (!best) {
-    limit = nodes + NODE_BUDGET;
+    limit = nodes + INITIAL_NODE_BUDGET;
     firstOnly = true;
     start = variants[0];
     for (depthOne = phaseOneBound(start.t, start.f, start.s); depthOne <= FALLBACK_PHASE_ONE && nodes < limit; depthOne++) {
